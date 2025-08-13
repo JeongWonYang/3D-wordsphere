@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Node Sphere — Roll, Bounce & Editable Labels</title>
+<style>
+  html,body{height:100%;margin:0;background:#000}
+  #app{position:fixed;inset:0}
+  .hint{
+    position:fixed;left:50%;top:16px;transform:translateX(-50%);
+    background:rgba(255,255,255,.85);border:1px solid #e5e7eb;border-radius:999px;
+    padding:8px 12px;font:13px/1 ui-sans-serif,system-ui;color:#334155;box-shadow:0 8px 24px rgba(0,0,0,.06)
+  }
+  /* 라벨 편집 패널 */
+  #labelPanel{
+    position:fixed;right:16px;top:16px;width:280px;max-width:90vw;
+    background:rgba(18,18,24,.85);backdrop-filter:blur(8px);
+    border:1px solid #242634;border-radius:14px;box-shadow:0 10px 30px rgba(0,0,0,.35);
+    padding:12px;color:#e5e7eb;font:13px/1.5 ui-sans-serif,system-ui
+  }
+  #labelsList{max-height:38vh;overflow:auto;border:1px solid #242634;border-radius:10px;padding:6px;background:#0e1118}
+  .row{display:flex;gap:6px;align-items:center;justify-content:space-between;padding:6px 8px;border-bottom:1px solid #1f2431}
+  .row input{flex:1;min-width:0;padding:6px 8px;border-radius:8px;border:1px solid #2d3142;background:#12141b;color:#e5e7eb}
+  .btn{padding:8px 10px;border-radius:10px;border:1px solid #2d3142;background:#1a1f2c;color:#e5e7eb}
+  .btn-del{padding:6px 8px;border-radius:8px;border:1px solid #3a2430;background:#25151b;color:#f8b4b4}
+  .btn-warn{border:1px solid #33283b;background:#261a28;color:#ffc0cb}
+</style>
+</head>
+<body>
+  <div id="app"></div>
+  <div class="hint">Drag then release to flick • The node sphere rolls & bounces • Double-click a label to edit</div>
+
+  <!-- 라벨 편집 패널 -->
+  <div id="labelPanel">
+    <div style="font-weight:700;margin-bottom:8px">Labels</div>
+    <div style="display:flex;gap:6px;margin-bottom:8px">
+      <input id="newLabel" placeholder="새 라벨" />
+      <button id="addLabelBtn" class="btn">Add</button>
+    </div>
+    <div id="labelsList"></div>
+    <div style="display:flex;gap:6px;margin-top:8px">
+      <button id="resetLabels" class="btn btn-warn" title="기본 라벨로 되돌리기">Reset</button>
+      <button id="exportLabels" class="btn" title="클립보드로 내보내기">Export</button>
+    </div>
+    <div style="color:#9aa3b2;margin-top:6px">Tip: 캔버스에서 라벨을 더블클릭해도 수정돼요.</div>
+  </div>
+
+  <script src="https://unpkg.com/three@0.160.0/build/three.min.js"></script>
+  <script>
+  // ===== Scene / Renderer =====
+  const app = document.getElementById('app');
+  const renderer = new THREE.WebGLRenderer({antialias:true,alpha:true});
+  renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+  renderer.setSize(innerWidth,innerHeight);
+  renderer.setClearColor(0x000000, 1);
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.0;
+  app.appendChild(renderer.domElement);
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(45, innerWidth/innerHeight, 0.1, 100);
+  camera.position.set(0,1.4,4.0);
+  camera.lookAt(0,0,0);
+
+  // Lights
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x334455, 0.55));
+  const dl = new THREE.DirectionalLight(0xffffff, 1.0);
+  dl.position.set(3,4,5);
+  scene.add(dl);
+
+  // ===== Ground & blob shadow =====
+  const ground = new THREE.Mesh(
+    new THREE.PlaneGeometry(20, 20),
+    new THREE.MeshStandardMaterial({color:0x0b0b0f, roughness:0.9, metalness:0})
+  );
+  ground.rotation.x = -Math.PI/2;
+  ground.position.y = -0.8;
+  scene.add(ground);
+
+  const blobTex = (() => {
+    const s = 256, c = document.createElement('canvas'); c.width=c.height=s;
+    const g = c.getContext('2d');
+    const grd = g.createRadialGradient(s/2,s/2,10, s/2,s/2,s/2);
+    grd.addColorStop(0,'rgba(0,0,0,0.35)');
+    grd.addColorStop(1,'rgba(0,0,0,0)');
+    g.fillStyle = grd; g.fillRect(0,0,s,s);
+    return new THREE.CanvasTexture(c);
+  })();
+  const shadow = new THREE.Mesh(
+    new THREE.PlaneGeometry(1.8,1.8),
+    new THREE.MeshBasicMaterial({map:blobTex, transparent:true, depthWrite:false})
+  );
+  shadow.rotation.x = -Math.PI/2;
+  shadow.position.y = ground.position.y + 0.01;
+  scene.add(shadow);
+
+  // ===== Parameters =====
+  const RADIUS = 1.0;                 // 구 반지름(물리/라벨 기준)
+  const INNER = RADIUS * 0.45;        // 가운데 비우는 반지름(↑ 비울수록 큼)
+  const COUNT = 600;                  // 노드 개수
+  const DOT_SIZE = 0.06;              // 점 크기(PointsMaterial size, 화면 픽셀 단위)
+  const LABEL_MULT = 1.12;            // 라벨 반경 배율(구 밖)
+
+  // ===== Node sphere (Points) =====
+  // 점들을 구체 껍질 쪽으로 살짝 치우치게 분포
+  function randomInHollowSphere(){
+    // 방향
+    const u = Math.random(), v = Math.random();
+    const theta = 2*Math.PI*u, phi = Math.acos(2*v-1);
+    const dir = new THREE.Vector3(
+      Math.sin(phi)*Math.cos(theta),
+      Math.cos(phi),
+      Math.sin(phi)*Math.sin(theta)
+    );
+    // 반경: INNER..RADIUS 사이, 표면 쪽으로 치우치도록 지수 분포
+    const t = Math.pow(Math.random(), 0.15);          // 0에 가까울수록 표면 쪽
+    const r = INNER + (RADIUS - INNER) * t;
+    return dir.multiplyScalar(r);
+  }
+
+  const geom = new THREE.BufferGeometry();
+  const positions = new Float32Array(COUNT*3);
+  const colors = new Float32Array(COUNT*3);
+
+  for(let i=0;i<COUNT;i++){
+    const p = randomInHollowSphere();
+    positions[i*3  ] = p.x;
+    positions[i*3+1] = p.y;
+    positions[i*3+2] = p.z;
+
+    // 청록~블루 그라디언트
+    const t = (p.length() - INNER)/(RADIUS - INNER); // 안쪽→바깥 0..1
+    const hue = 0.55 - 0.18*t; // 0.55≈청록 → 0.37≈파랑
+    const col = new THREE.Color().setHSL(hue, 0.75, 0.55);
+    colors[i*3  ] = col.r;
+    colors[i*3+1] = col.g;
+    colors[i*3+2] = col.b;
+  }
+  geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+  const ptsMat = new THREE.PointsMaterial({
+    size: DOT_SIZE,
+    vertexColors: true,
+    transparent: true,
+    opacity: 0.95,
+    depthWrite: false,         // 살짝 빛 번지는 느낌
+    sizeAttenuation: true
+  });
+
+  // 물리 회전을 위해 컨테이너 오브젝트에 붙임
+  const ball = new THREE.Object3D();
+  const dots = new THREE.Points(geom, ptsMat);
+  ball.add(dots);
+  scene.add(ball);
+
+  // ===== LABELS (editable, outside) =====
+  const LS_KEY = 'bead_labels_v1';
+  const defaultLabels = [
+    'Design','Archive','Research','Budget','Vendor','Lighting','Set','Brand',
+    'Story','Render','Docs','Ops','Pitch','Plan','Concept','User','Stage','CMF'
+  ];
+  const state = { labels: JSON.parse(localStorage.getItem(LS_KEY) || 'null') || defaultLabels };
+  function saveLabels(){ localStorage.setItem(LS_KEY, JSON.stringify(state.labels)); }
+
+  function textTexture(text){
+    const c = document.createElement('canvas'); c.width=512; c.height=256;
+    const g = c.getContext('2d');
+    g.clearRect(0,0,512,256);
+    g.shadowColor='rgba(255,255,255,0.45)'; g.shadowBlur=22;
+    g.fillStyle='#ffffff';
+    g.font='600 42px ui-sans-serif, Segoe UI, Roboto';
+    g.textAlign='center'; g.textBaseline='middle';
+    g.fillText(text, 256, 128);
+    const tex = new THREE.CanvasTexture(c); tex.minFilter = THREE.LinearFilter;
+    return tex;
+  }
+  function makeTextSprite(text, idx){
+    const mat = new THREE.SpriteMaterial({
+      map: textTexture(text), transparent:true,
+      depthTest:false, depthWrite:false
+    });
+    const spr = new THREE.Sprite(mat);
+    const scale = 0.45; spr.scale.set(scale*2.0, scale, 1);
+    spr.userData.index = idx;
+    return spr;
+  }
+  function updateSpriteText(sprite, text){
+    sprite.material.map.dispose();
+    sprite.material.map = textTexture(text);
+    sprite.material.needsUpdate = true;
+  }
+
+  function fibonacciSphere(n, r = RADIUS * LABEL_MULT){
+    const out = [], phi = Math.PI*(3 - Math.sqrt(5));
+    for(let i=0;i<n;i++){
+      const y = 1 - (i/(n-1))*2, rad = Math.sqrt(1-y*y), th = phi*i;
+      out.push(new THREE.Vector3(Math.cos(th)*rad*r, y*r, Math.sin(th)*rad*r));
+    }
+    return out;
+  }
+
+  const labelsGroup = new THREE.Group();
+  function rebuildLabels(){
+    while(labelsGroup.children.length) labelsGroup.remove(labelsGroup.children[0]);
+    const pts = fibonacciSphere(state.labels.length);
+    state.labels.forEach((t,i)=>{ const s=makeTextSprite(t,i); s.position.copy(pts[i]); labelsGroup.add(s); });
+    saveLabels();
+  }
+  ball.add(labelsGroup);   // ← 점 구와 함께 회전/이동
+  rebuildLabels();
+
+  // ===== Physics (same as before) =====
+  const FLOOR_Y = ground.position.y;
+  const BOUNDS = 4.0, GRAV = 6.5, RESTITUTION = 0.62, GROUND_FRICTION = 0.985, AIR_DRAG = 0.999;
+  const pos = new THREE.Vector3(0, 0.2, 0);
+  const vel = new THREE.Vector3(0, 0, 0);
+  ball.position.copy(pos);
+
+  function applyRolling(dt){
+    const onGround = (pos.y - RADIUS) <= FLOOR_Y + 1e-4;
+    const vXZ = new THREE.Vector2(vel.x, vel.z);
+    const speed = vXZ.length();
+    if(onGround && speed > 1e-4){
+      const axis = new THREE.Vector3(vel.z, 0, -vel.x).normalize(); // up x vel
+      const angle = (speed * dt) / RADIUS; // s=r*θ → θ=s/r
+      const q = new THREE.Quaternion().setFromAxisAngle(axis, angle);
+      ball.quaternion.premultiply(q);
+    }
+  }
+
+  // Mouse flick control
+  let dragging=false, startX=0, startY=0, lastX=0, lastY=0;
+  renderer.domElement.style.cursor='grab';
+  function onDown(e){ dragging=true; startX=lastX=e.clientX; startY=lastY=e.clientY; renderer.domElement.style.cursor='grabbing'; }
+  function onMove(e){ if(!dragging) return; lastX=e.clientX; lastY=e.clientY; }
+  function onUp(){
+    if(!dragging) return; dragging=false; renderer.domElement.style.cursor='grab';
+    const dx=(lastX-startX), dy=(lastY-startY);
+    vel.x +=  0.015*dx; vel.z += -0.015*dy; vel.y = Math.max(vel.y, 1.2);
+  }
+  renderer.domElement.addEventListener('mousedown', onDown);
+  window.addEventListener('mousemove', onMove);
+  window.addEventListener('mouseup', onUp);
+
+  // ===== Animate =====
+  let prev = performance.now();
+  function tick(now){
+    const dt = Math.min(0.033, (now-prev)/1000); prev = now;
+
+    vel.y -= GRAV*dt;
+    pos.addScaledVector(vel, dt);
+
+    if(pos.y - RADIUS < FLOOR_Y){
+      pos.y = FLOOR_Y + RADIUS;
+      if(vel.y < 0) vel.y = -vel.y * RESTITUTION;
+      vel.x *= GROUND_FRICTION; vel.z *= GROUND_FRICTION;
+    } else {
+      vel.multiplyScalar(AIR_DRAG);
+    }
+    if(Math.abs(pos.x) + RADIUS > BOUNDS){
+      pos.x = THREE.MathUtils.clamp(pos.x, -BOUNDS + RADIUS, BOUNDS - RADIUS);
+      vel.x = -vel.x * RESTITUTION;
+    }
+    if(Math.abs(pos.z) + RADIUS > BOUNDS){
+      pos.z = THREE.MathUtils.clamp(pos.z, -BOUNDS + RADIUS, BOUNDS - RADIUS);
+      vel.z = -vel.z * RESTITUTION;
+    }
+
+    ball.position.copy(pos);
+
+    // shadow follow
+    shadow.position.set(pos.x, shadow.position.y, pos.z);
+    const h = Math.max(0.2, (pos.y - FLOOR_Y));
+    shadow.scale.setScalar(1.0 + (1.2 - Math.min(1.2, h)));
+    shadow.material.opacity = 0.45 * (1.2 - Math.min(1.2, h));
+
+    applyRolling(dt);
+
+    renderer.render(scene, camera);
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+
+  // Resize
+  addEventListener('resize', ()=>{
+    renderer.setSize(innerWidth,innerHeight);
+    camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix();
+  });
+
+  // ===== Label Panel Logic =====
+  const listEl = document.getElementById('labelsList');
+  const newInput = document.getElementById('newLabel');
+  document.getElementById('addLabelBtn').onclick = addLabel;
+  document.getElementById('resetLabels').onclick = ()=>{ state.labels=[...defaultLabels]; rebuildLabels(); renderList(); };
+  document.getElementById('exportLabels').onclick = ()=>{
+    navigator.clipboard.writeText(JSON.stringify(state.labels, null, 2));
+    alert('Copied labels JSON to clipboard.');
+  };
+  newInput.addEventListener('keydown', e=>{ if(e.key==='Enter') addLabel(); });
+
+  function addLabel(){
+    const t=(newInput.value||'').trim(); if(!t) return;
+    state.labels.push(t); newInput.value=''; rebuildLabels(); renderList();
+  }
+  function removeLabel(i){ state.labels.splice(i,1); rebuildLabels(); renderList(); }
+  function renameLabel(i, text){ state.labels[i]=text; rebuildLabels(); renderList(); }
+
+  function renderList(){
+    listEl.innerHTML='';
+    state.labels.forEach((t,i)=>{
+      const row=document.createElement('div'); row.className='row';
+      const inp=document.createElement('input'); inp.value=t; inp.onchange=()=>renameLabel(i, inp.value.trim());
+      const del=document.createElement('button'); del.textContent='Del'; del.className='btn-del'; del.onclick=()=>removeLabel(i);
+      row.append(inp, del); listEl.appendChild(row);
+    });
+  }
+  renderList();
+
+  // ===== Double-click label in 3D to edit =====
+  const ray = new THREE.Raycaster(); const mouse = new THREE.Vector2();
+  renderer.domElement.addEventListener('dblclick', (e)=>{
+    const r=renderer.domElement.getBoundingClientRect();
+    mouse.x=((e.clientX-r.left)/r.width)*2-1; mouse.y=-((e.clientY-r.top)/r.height)*2+1;
+    ray.setFromCamera(mouse, camera);
+    const hits = ray.intersectObjects(labelsGroup.children, true);
+    if(hits.length){
+      const spr = hits[0].object;
+      const idx = spr.userData.index ?? labelsGroup.children.indexOf(spr);
+      const current = state.labels[idx] || '';
+      const next = prompt('라벨 수정', current);
+      if(next !== null){
+        const txt = next.trim();
+        if(txt){ state.labels[idx]=txt; updateSpriteText(spr, txt); saveLabels(); renderList(); }
+      }
+    }
+  });
+
+  // window.replaceLabels = (arr)=>{ state.labels=[...arr]; rebuildLabels(); renderList(); };
+  </script>
+</body>
+</html>
